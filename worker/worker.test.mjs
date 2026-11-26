@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handleRequest, headingEndpoint, satelliteUrl, validateInput, MODEL } from "./index.js";
+import { handleRequest, headingEndpoint, satelliteUrl, validateInput, MODEL, NATIVE_CLIENT } from "./index.js";
 import { gridCells, resultSchema, validateResult, ZONE_TITLES } from "../js/spot-contract.js";
 import { WATERS } from "../js/data.js";
 
@@ -349,4 +349,71 @@ test("provider failures identify the service and recovery without leaking upstre
     assert.ok(!body.error.includes("PRIVATE"));
     assert.equal(response.status, status === 429 && service === "anthropic" ? 429 : 502);
   }
+});
+
+// The Oregon Fish Forecast iPhone app: no Origin, names itself with x-client, still needs the passphrase.
+const eddyEnv = { ...env, EDDY_OWNER_KEY: "test-only-eddy-key" };
+const question = { messages: [{ role: "user", content: "Where should I fish near Bend?" }], page: "lower-deschutes-warm-springs-trout-creek" };
+function nativeRequest(pathname, body, headers = {}) {
+  return new Request("https://redside-advisor.test" + pathname, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-client": NATIVE_CLIENT, "x-app-passphrase": env.APP_PASSPHRASE, ...headers },
+    body: JSON.stringify(body),
+  });
+}
+const noUpstream = () => assert.fail("no upstream call expected");
+
+test("the iPhone app reaches Eddy without an Origin and gets Eddy's stream back", async () => {
+  let seen;
+  const stream = '{"type":"text","text":"Try the Crooked River."}\n{"type":"done","stop":"end_turn"}\n';
+  const response = await handleRequest(nativeRequest("/api/eddy", question), eddyEnv, async (url, options) => {
+    seen = { url, options };
+    return new Response(stream, { headers: { "content-type": "application/x-ndjson" } });
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), stream);
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+  assert.equal(seen.url, "https://oregon-fish-forecast-eddy.netlify.app/api/ask");
+  assert.equal(seen.options.headers["x-eddy-key"], "test-only-eddy-key");
+  assert.equal(seen.options.headers.origin, "https://oregonfishforecast.com");
+  assert.deepEqual(JSON.parse(seen.options.body), question);
+});
+
+test("the iPhone app still needs the passphrase", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", question, { "x-app-passphrase": "wrong" }), eddyEnv, noUpstream);
+  assert.equal(response.status, 401);
+});
+
+test("a request with no Origin that does not name the app is refused", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", question, { "x-client": "something-else" }), eddyEnv, noUpstream);
+  assert.equal(response.status, 403);
+});
+
+test("a browser on another site cannot claim to be the app", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", question, { origin: "https://example.com" }), eddyEnv, noUpstream);
+  assert.equal(response.status, 403);
+});
+
+test("Eddy needs its owner key set on the Worker", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", question), env, noUpstream);
+  assert.equal(response.status, 503);
+});
+
+test("Eddy rejects an out-of-order conversation before calling the website", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", { messages: [{ role: "assistant", content: "Hi" }] }), eddyEnv, noUpstream);
+  assert.equal(response.status, 400);
+});
+
+test("Eddy's own error message comes back as the Worker's error", async () => {
+  const response = await handleRequest(nativeRequest("/api/eddy", question), eddyEnv, async () =>
+    new Response(JSON.stringify({ type: "error", message: "Eddy could not load today’s data. Try again shortly." }), { status: 503 }));
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "Eddy could not load today’s data. Try again shortly." });
+});
+
+test("the iPhone app can use photo analysis too", async () => {
+  const response = await handleRequest(nativeRequest("/analyze", input()), env, upstream());
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+  assert.equal((await response.json()).kind, "plan");
 });

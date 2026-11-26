@@ -24,6 +24,15 @@ The first deploy creates the Worker. It returns a configuration error until all 
 
 For later Worker updates, run `npx wrangler deploy` again from `worker`. Existing Wrangler secrets persist. [Cloudflare documents secret deployment and local development here.](https://developers.cloudflare.com/workers/configuration/secrets/)
 
+## Oregon Fish Forecast iPhone app
+
+The Oregon Fish Forecast iPhone app (repository `Kenny-Yukich/oregon-fish-forecast-ios`) uses this Worker for its AI features.
+
+- **How the app is let in.** An app is not a browser, so it sends no `Origin`. A request with no `Origin` and `x-client: oregon-fish-forecast-ios` is treated as the app: it gets no CORS headers and still needs `x-app-passphrase`. The person types the passphrase into the app's settings once; it is stored in the iPhone's Keychain and never built into the app. Browsers always send `Origin` on these requests, so a web page cannot pass as the app, and requests from other sites are still refused.
+- **`POST /api/eddy`** is Eddy, the oregonfishforecast.com assistant. The body is Eddy's own: `{ messages: [{ role: "user", content: "..." }, ...], page?: "<guide water id>" }`, alternating turns that start and end with the user (questions up to 800 characters, at most 40 turns). The Worker forwards it to Eddy's endpoint (`EDDY_ENDPOINT`, default `https://oregon-fish-forecast-eddy.netlify.app/api/ask`) as the site owner, then streams Eddy's newline-delimited JSON straight back (`text`, `search`, `sources`, `done`, `refusal`, `error` lines). Eddy's own error sentences come back as `{ error }`.
+- **`EDDY_OWNER_KEY`** (secret, required for `/api/eddy`): the owner access code for Eddy, the same code as the website's owner unlock link. Set it with `npx wrangler secret put EDDY_OWNER_KEY`. Questions from the app count as the owner's (no daily limit), so anyone with the passphrase can use Eddy freely; keep the passphrase to people you trust and set a spend limit on the Anthropic workspace.
+- `EDDY_ORIGIN` (optional var, default `https://oregonfishforecast.com`) is the site origin the Worker presents to Eddy.
+
 ## GitHub Pages origin and map token
 
 `wrangler.toml` is configured for the expected Pages origin `https://kenny-yukich.github.io`. Confirm the actual site in the GitHub repository's **Settings → Pages**. If the site has a custom domain, replace `ALLOWED_ORIGIN` with that one origin and redeploy.

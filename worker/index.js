@@ -5,6 +5,13 @@ export const MODEL = "claude-sonnet-5";
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const TOOL = "return_spot_analysis";
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
+// The Oregon Fish Forecast iPhone app is not a browser: it sends no Origin and names itself with this x-client value.
+// It still needs the passphrase, which the person types into the app once (it is never built into the app).
+export const NATIVE_CLIENT = "oregon-fish-forecast-ios";
+// Eddy, the oregonfishforecast.com assistant. /api/eddy forwards the app's conversation there with the owner's key.
+const EDDY_ENDPOINT = "https://oregon-fish-forecast-eddy.netlify.app/api/ask";
+const EDDY_ORIGIN = "https://oregonfishforecast.com";
+const EDDY_BODY_BYTES = 32 * 1024;
 
 class RequestError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -267,6 +274,32 @@ async function advisor(input, env, fetcher) {
   return { answer };
 }
 
+// Oregon Fish Forecast's Eddy for the iPhone app. The conversation goes to the website's Eddy endpoint with the
+// owner's key (EDDY_OWNER_KEY), so the app gets the same answers, site data and web search as oregonfishforecast.com.
+// Eddy's newline-delimited JSON stream is passed straight back.
+async function eddy(request, env, fetcher, cors) {
+  const input = await readJson(request, EDDY_BODY_BYTES);
+  const messages = isObject(input) && Array.isArray(input.messages) ? input.messages : [];
+  need(messages.length >= 1 && messages.length <= 40 && messages.every((m, i) => isObject(m) &&
+    m.role === (i % 2 === 0 ? "user" : "assistant") && boundedText(m.content, m.role === "user" ? 800 : 4000)) &&
+    messages.at(-1).role === "user" && (input.page == null || (typeof input.page === "string" && /^[a-z0-9-]{1,120}$/.test(input.page))),
+  "Invalid question.");
+  const upstream = await fetcher(env.EDDY_ENDPOINT || EDDY_ENDPOINT, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: env.EDDY_ORIGIN || EDDY_ORIGIN, "x-eddy-key": env.EDDY_OWNER_KEY },
+    body: JSON.stringify({ messages: messages.map(m => ({ role: m.role, content: m.content })), ...(input.page ? { page: input.page } : {}) }),
+  });
+  if (!upstream.ok || !upstream.body) {
+    // Eddy's own errors are short, friendly sentences; anything else gets a generic message.
+    let message = "Eddy couldn't answer just now. Try again.";
+    try { const body = await upstream.json(); if (boundedText(body?.message, 300)) message = body.message; } catch {}
+    return respond({ error: message }, upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502, cors);
+  }
+  const headers = { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "vary": "Origin" };
+  if (cors) headers["access-control-allow-origin"] = cors;
+  return new Response(upstream.body, { status: 200, headers });
+}
+
 function respond(body, status, origin) {
   const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "vary": "Origin", "x-content-type-options": "nosniff" };
   if (origin) headers["access-control-allow-origin"] = origin;
@@ -282,9 +315,13 @@ export async function handleRequest(request, env, fetcher = fetch) {
     if (url.origin !== env.ALLOWED_ORIGIN || (url.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(url.hostname))) throw new Error();
     allowed = url.origin;
   } catch { return respond({ error: "Set a single valid ALLOWED_ORIGIN in the Worker configuration." }, 503); }
-  if (origin !== allowed) return respond({ error: "Origin not allowed." }, 403);
+  // Browsers always send Origin on these requests, so a request without one that names the iPhone app is the app.
+  // It gets no CORS headers and still has to pass the passphrase check below.
+  const native = origin === null && request.headers.get("x-client") === NATIVE_CLIENT;
+  if (origin !== allowed && !native) return respond({ error: "Origin not allowed." }, 403);
+  const cors = native ? undefined : allowed;
   const pathname = new URL(request.url).pathname;
-  if (!["/analyze", "/api/advisor"].includes(pathname)) return respond({ error: "Not found." }, 404, allowed);
+  if (!["/analyze", "/api/advisor", "/api/eddy"].includes(pathname)) return respond({ error: "Not found." }, 404, cors);
   if (request.method === "OPTIONS") {
     const requestedHeaders = (request.headers.get("access-control-request-headers") || "").toLowerCase().split(",").map(header => header.trim()).filter(Boolean);
     if (request.headers.get("access-control-request-method") !== "POST" || requestedHeaders.some(header => !["content-type", "x-app-passphrase"].includes(header))) {
@@ -296,19 +333,22 @@ export async function handleRequest(request, env, fetcher = fetch) {
       "vary": "Origin", "cache-control": "no-store",
     } });
   }
-  if (request.method !== "POST") return respond({ error: "Use POST." }, 405, allowed);
-  if (!env.APP_PASSPHRASE || !env.ANTHROPIC_API_KEY || (pathname === "/analyze" && !env.MAPBOX_TOKEN)) {
-    return respond({ error: "Worker secrets are not configured." }, 503, allowed);
+  if (request.method !== "POST") return respond({ error: "Use POST." }, 405, cors);
+  const missingSecret = pathname === "/api/eddy" ? !env.EDDY_OWNER_KEY
+    : !env.ANTHROPIC_API_KEY || (pathname === "/analyze" && !env.MAPBOX_TOKEN);
+  if (!env.APP_PASSPHRASE || missingSecret) {
+    return respond({ error: "Worker secrets are not configured." }, 503, cors);
   }
-  if (request.headers.get("x-app-passphrase") !== env.APP_PASSPHRASE) return respond({ error: "Enter the correct app passphrase in Settings." }, 401, allowed);
+  if (request.headers.get("x-app-passphrase") !== env.APP_PASSPHRASE) return respond({ error: "Enter the correct app passphrase in Settings." }, 401, cors);
   try {
+    if (pathname === "/api/eddy") return await eddy(request, env, fetcher, cors);
     anthropicWorkspace(env);
     const input = await readJson(request, pathname === "/analyze" ? MAX_BODY_BYTES : 200000);
-    return respond(pathname === "/analyze" ? await analyze(validateInput(input), env, fetcher) : await advisor(input, env, fetcher), 200, allowed);
+    return respond(pathname === "/analyze" ? await analyze(validateInput(input), env, fetcher) : await advisor(input, env, fetcher), 200, cors);
   } catch (error) {
-    if (error instanceof RequestError) return respond({ error: error.message }, error.status, allowed);
+    if (error instanceof RequestError) return respond({ error: error.message }, error.status, cors);
     // Upstream exceptions can contain URLs/tokens. Do not return or log them.
-    return respond({ error: "The request could not finish. Check your connection and try again." }, 502, allowed);
+    return respond({ error: "The request could not finish. Check your connection and try again." }, 502, cors);
   }
 }
 
